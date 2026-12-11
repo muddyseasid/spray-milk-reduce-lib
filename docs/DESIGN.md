@@ -50,10 +50,54 @@ Orchestration:        pipeline.py -> http_api.py / cli.py -> __main__.py
 
 `scorch_drift_fence` 对三环焦粉风险得分先减去最大得分后再做指数映射与补偿归一，彻底规避极大正值溢出与极小负值全下溢导致的 `0/0` 异常。`dairy_snap_wal` 采用 `WAL` 日志模式和 `BEGIN IMMEDIATE` 显式写锁，对 `expected_rule_version` 执行乐观锁校验，并通过 `batch_key` 唯一约束保证重复提交幂等。
 
-## 4. 第二阶段演进预留钩子
+## 4. 第二阶段演进：混合动态打包（已实现）
 
-当前 v1 版本保持核心协议简洁稳定，文档与契约中为后续第二阶段演进预留三个低耦合扩展点：
+第二阶段在保持 v1 全部模块与契约向后兼容的前提下，落地了动态混合微批打包，并为双版本灰度与自适应降权保留剩余两个低耦合扩展点。
 
-1. **动态混合微批打包对齐（Mixed Dynamic Packing Hook）**：`FeedWindowPolicy` 与 `TowerRingReduceService` 预留 `pack_strategy` 扩展位，可在 v2 中接入按喷嘴组异构长度打包与子批边界对齐校验。
-2. **双版本灰度影子回滚隔离（Canary Shadow Dual-Version Hook）**：`DairySnapWalStore` 的 `dairy_rules` 表已包含 `mode` 字段，v2 可在同一采样流上并行运行主版本与影子版本累积器并在回滚时零污染切换。
-3. **自适应离群分片降权与增量对账快照（Adaptive Outlier Downweighting Hook）**：`ScorchDriftFenceService` 的隔离决策契约预留 `weight_dampening` 系数，v2 可结合历史对账快照对高黏壁风险环区执行平滑降权而非硬隔离。
+### 4.1 新增模块与依赖位置
+
+```text
+Level 0: atomizer_run_feed   dairy_snap_wal (新增 packing_buffers/control_checkpoints/packing_runs 表)
+                 \                  /
+Level 1:          powder_humid_norm
+                          |
+Level 2:           tower_ring_reduce (新增 nozzle x ring 双精度累积器与状态快照/恢复)
+                     /            \
+Level 3:  inlet_temp_accum   scorch_drift_fence
+                     \            /
+Level 3.5:        mixed_dynamic_packing  <-- 第二阶段：系统决策合批（仅依赖充分统计量）
+                          |
+Level 4:            spray_order_bench
+                          |
+Orchestration: pipeline.py (ingest_packing_sub_batch/flush/sweep/recover) -> http_api.py / cli.py
+```
+
+`mixed_dynamic_packing` 不接触原始样本，只接收上游已归约的常数大小 double-double 状态，因此内存与喷嘴/环组合数成正比、与样本总量无关。
+
+### 4.2 喷嘴维度归约如何保证混报/单报一致
+
+`tower_ring_reduce` 在环累积器之外并行维护 `(nozzle_id, ring_zone)` 维度的同构 `RingAccumulatorState`，二者复用 `_binary_tree_fold` 与 `merge_ring_states` 同一套无误差 double-double 核。混报（一个子批含多喷嘴）与单报（每子批一喷嘴）只是对同一批规范键叶子的不同分组，结合律保证：
+
+1. 喷嘴 × 环投影水分在两种上报方式下逐位一致；
+2. 喷嘴状态按环向上合并复现环级摘要（float 投影误差为 0）；
+3. 掩码样本在 Level 0 已零贡献，喷嘴统计天然不被洗塔/填充/超窗帧污染。
+
+### 4.3 系统决策合批与确定性重放
+
+`MixedDynamicPackingService` 的合批判定是事件时间、水位、缓冲容量与已观测喷嘴集合的纯函数，触发优先级固定为：全喷嘴到齐 → 容量上限 → 水位老化。所有阈值来自不可变 `PackingPolicy`，不读取墙钟，因此整批回放会复现与在线拆批完全相同的合批点，进而产生相同的梯度步数与温偏。
+
+### 4.4 温偏拆批等价、并发与重启续跑
+
+- 一个逻辑 run 关闭时，pipeline 用**独立的临时 reducer** 仅对该 run 的合并状态求一次 run 级归约并驱动一次梯度 step；长生命周期全局累积器只服务跨 run 的喷嘴水分查询接口，避免重启后把恢复的在途子批重复计入 run 级温偏。
+- HTTP 提交由进程内 `RLock` 串行化，SQLite 侧 `BEGIN IMMEDIATE` 与 `(run_id, batch_key)` 主键保证跨进程/跨线程的幂等与不丢不重。
+- 子批先写 `packing_buffers` 再改内存；累积器检查点每次合批后落 `control_checkpoints`。重启时打包缓冲只从缓冲行这一个事实来源重建，消除双重装载；`run_epoch` 单调递增以支持同一 `run_id` 的重复开关。
+- 换版/回滚通过 `clear_packing_buffers_for_rule` 丢弃旧版本在途缓冲，并重置打包/环/梯度累积器，实现跨版本零污染。
+
+### 4.5 资源边界
+
+打包路径不保存样本明细，流式状态为常数大小；基准脚本（`bench_scripts/`）实测同规模下打包路径耗时约为 v1 的 1.0–1.1 倍、单批峰值内存仍随 N 线性且绝对值约百 KB 级，满足 SPEC 第 8 条不变量。
+
+### 4.6 剩余预留钩子
+
+1. **双版本灰度影子回滚隔离（Canary Shadow Dual-Version Hook）**：`dairy_rules.mode` 字段已支持 `active`/`shadow`，可在同一采样流上并行主/影子累积器。
+2. **自适应离群分片降权（Adaptive Outlier Downweighting Hook）**：`RingQuarantineAction.weight_dampening` 系数已预留，可结合对账快照做平滑降权而非硬隔离。

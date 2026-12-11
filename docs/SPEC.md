@@ -56,3 +56,26 @@
 ## 4. 第二阶段协议扩展约束
 
 第二阶段引入混合动态打包、双版本灰度影子回滚与自适应降权时，必须保持以上全部 v1 契约字段向后兼容，新增字段一律提供保守默认值以确保现有客户端与回放测试持续通过。
+
+## 5. 第二阶段混合动态打包契约（已落地）
+
+### 5.1 喷嘴 × 塔环水分采样接口
+- `GET /api/v1/spray/nozzles` 返回 `{nozzle_id: {ring_zone: 水分充分统计量}}`，每个喷嘴在每个塔环上的计数、均值、方差均由与塔环归约同一套 double-double 合并核产生。
+- **混报/单报一致性**：同一批有效采样无论以单条混合上报还是按喷嘴拆批上报，喷嘴水分结果严格一致；将喷嘴 × 环状态按环向上合并可复现环级摘要（投影 float 误差为 0，DD 低位肢重结合噪声 `< 1e-15` 相对误差）。
+- **掩码零贡献延续**：CIP 洗塔空位（`cip_wash_active`）、微批填充（`is_padding`）、哨兵/非有限值与超水位（`future_fenced`/`late_dropped`）样本在 feed 层即被隔离，绝不进入任何喷嘴统计。
+
+### 5.2 系统决策的混合动态打包
+- 客户端只负责提交子批（`POST /api/v1/spray/packing/runs`，携带 `run_id` + `batch_key`），**合批时机由系统决定**并在 `packing_decision.reason` 给出机器可读理由：
+  - `all_nozzles_reported`：预期喷嘴全部到齐（最高优先级）；
+  - `capacity_limit`：缓冲样本数或子批数达到 `PackingPolicy` 上限；
+  - `watermark_age`：最老缓冲事件（按子批内最小事件时间）相对事件时间水位超过 `watermark_age_ms`，全部触发仅依赖事件时间、不依赖墙钟，保证可确定性重放；
+  - `explicit_flush`：`POST /api/v1/spray/packing/flush` 显式关单；`POST /api/v1/spray/packing/sweep` 按水位批量老化。
+- 打包器只保留常数大小 double-double 充分统计量，不保留随样本量增长的明细。
+
+### 5.3 温偏拆批等价与重启续跑
+- 一个逻辑 run 关闭时只产生**一次**梯度累积与一次 `finalize_step`，因此拆批、乱序、并发交错与整批回放的最终进风温偏（`ring_temp_offsets_c`）严格一致，LR 衰减按 run 步数推进。
+- 子批先持久化进 SQLite WAL（`packing_buffers`，按 `(run_id, batch_key)` 幂等），累积器检查点（`control_checkpoints`）在每次合批后写入；进程重启通过 `recover_packing_state` 从缓冲行重建在途 run，续跑结果与无重启一致且不重复计数。
+- run 可重复打开/关闭，`packing_runs` 以单调 `run_epoch` 记录每次关闭实例及其合批理由；换版/回滚清空旧版本全部在途缓冲（版本隔离）。
+
+### 5.4 资源边界
+- 流式聚合状态（环 + 喷嘴 × 环累积器、梯度累积器、打包缓冲）保持常数大小，与已关闭 run 数量无关；单批端到端处理峰值内存仍为 O(N)，处理耗时相对 v1 路径无显著回归（同规模实测约 1.0–1.1 倍）。

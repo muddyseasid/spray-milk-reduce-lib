@@ -8,7 +8,13 @@ from typing import Sequence
 from spray_milk_reduce.dairy_snap_wal.contracts import DairyRuleVersion
 from spray_milk_reduce.powder_humid_norm.contracts import NormalizedPowderSample
 
-from .contracts import DoubleDouble, RetractionResult, RingAccumulatorState, TowerReductionOutput
+from .contracts import (
+    DoubleDouble,
+    NozzleMoistureSummary,
+    RetractionResult,
+    RingAccumulatorState,
+    TowerReductionOutput,
+)
 
 _RING_ZONES: tuple[str, ...] = ("upper", "middle", "lower")
 _SPLIT: float = 134217729.0  # 2**27 + 1 for exact Dekker product split
@@ -66,6 +72,66 @@ def _empty_ring_state(ring_zone: str, rule_version: int) -> RingAccumulatorState
     )
 
 
+def ring_state_to_dict(state: RingAccumulatorState) -> dict:
+    """JSON-serialize a constant-size double-double ring accumulator state."""
+    return {
+        "ring_zone": state.ring_zone,
+        "rule_version": state.rule_version,
+        "count": state.count,
+        "moisture_mean_dd": list(state.moisture_mean_dd),
+        "moisture_ssq_dd": list(state.moisture_ssq_dd),
+        "norm_moisture_mean_dd": list(state.norm_moisture_mean_dd),
+        "norm_moisture_ssq_dd": list(state.norm_moisture_ssq_dd),
+        "enthalpy_mean_dd": list(state.enthalpy_mean_dd),
+        "exhaust_delta_sum_dd": list(state.exhaust_delta_sum_dd),
+        "speck_sum_dd": list(state.speck_sum_dd),
+    }
+
+
+def ring_state_from_dict(payload: dict) -> RingAccumulatorState:
+    """Rebuild a ring accumulator state from a serialized persistence record."""
+    return RingAccumulatorState(
+        ring_zone=str(payload["ring_zone"]),
+        rule_version=int(payload["rule_version"]),
+        count=int(payload["count"]),
+        moisture_mean_dd=tuple(payload["moisture_mean_dd"]),
+        moisture_ssq_dd=tuple(payload["moisture_ssq_dd"]),
+        norm_moisture_mean_dd=tuple(payload["norm_moisture_mean_dd"]),
+        norm_moisture_ssq_dd=tuple(payload["norm_moisture_ssq_dd"]),
+        enthalpy_mean_dd=tuple(payload["enthalpy_mean_dd"]),
+        exhaust_delta_sum_dd=tuple(payload["exhaust_delta_sum_dd"]),
+        speck_sum_dd=tuple(payload["speck_sum_dd"]),
+    )
+
+
+def _project_nozzle_summary(nozzle_id: str, state: RingAccumulatorState) -> NozzleMoistureSummary:
+    """Project a nozzle's per-ring double-double state to a float moisture summary."""
+    if state.count <= 0:
+        return NozzleMoistureSummary(
+            nozzle_id=nozzle_id,
+            ring_zone=state.ring_zone,
+            rule_version=state.rule_version,
+            count=0,
+            moisture_mean=0.0,
+            moisture_var=0.0,
+            norm_moisture_mean=0.0,
+            norm_moisture_mean_var=0.0,
+        )
+    return NozzleMoistureSummary(
+        nozzle_id=nozzle_id,
+        ring_zone=state.ring_zone,
+        rule_version=state.rule_version,
+        count=state.count,
+        moisture_mean=state.moisture_mean_dd[0] + state.moisture_mean_dd[1],
+        moisture_var=max(0.0, (state.moisture_ssq_dd[0] + state.moisture_ssq_dd[1]) / state.count),
+        norm_moisture_mean=state.norm_moisture_mean_dd[0] + state.norm_moisture_mean_dd[1],
+        norm_moisture_mean_var=max(
+            0.0,
+            (state.norm_moisture_ssq_dd[0] + state.norm_moisture_ssq_dd[1]) / state.count,
+        ),
+    )
+
+
 def _leaf_state(sample: NormalizedPowderSample) -> RingAccumulatorState:
     return RingAccumulatorState(
         sample.ring_zone, sample.rule_version, 1,
@@ -110,6 +176,10 @@ class TowerRingReduceService:
     def __init__(self, rule_version: int = 1, max_history_entries: int = 32) -> None:
         self._rule_version = rule_version
         self._ring_states = {z: _empty_ring_state(z, rule_version) for z in _RING_ZONES}
+        # Phase 2 nozzle x ring sufficient statistics. Only constant-size
+        # double-double states are retained (no per-sample detail), so streaming
+        # memory stays bounded by the distinct nozzle/ring combination count.
+        self._nozzle_states: dict[tuple[str, str], RingAccumulatorState] = {}
         self._recent_shard_states: deque[tuple[str, dict[str, RingAccumulatorState]]] = deque(
             maxlen=max(1, max_history_entries)
         )
@@ -122,7 +192,80 @@ class TowerRingReduceService:
         """Reset streaming ring accumulators when rule version switches."""
         self._rule_version = rule.rule_version
         self._ring_states = {z: _empty_ring_state(z, rule.rule_version) for z in _RING_ZONES}
+        self._nozzle_states = {}
         self._recent_shard_states.clear()
+
+    def restore_streaming_state(
+        self,
+        rule_version: int,
+        ring_states: dict[str, RingAccumulatorState],
+        nozzle_states: dict[tuple[str, str], RingAccumulatorState] | None = None,
+    ) -> None:
+        """Rebuild bounded streaming accumulators after a process restart."""
+        self._rule_version = rule_version
+        self._ring_states = {
+            z: ring_states.get(z, _empty_ring_state(z, rule_version)) for z in _RING_ZONES
+        }
+        self._nozzle_states = dict(nozzle_states or {})
+        self._recent_shard_states.clear()
+
+    def snapshot_streaming_state(self) -> dict[str, dict]:
+        """Serialize ring and nozzle accumulator states for WAL persistence."""
+        return {
+            "rule_version": self._rule_version,
+            "ring_states": {
+                z: ring_state_to_dict(state) for z, state in self._ring_states.items()
+            },
+            "nozzle_states": [
+                {
+                    "nozzle_id": nozzle_id,
+                    "state": ring_state_to_dict(state),
+                }
+                for (nozzle_id, _ring), state in sorted(self._nozzle_states.items())
+            ],
+        }
+
+    @classmethod
+    def streaming_state_from_dict(cls, payload: dict) -> tuple[int, dict, dict]:
+        """Deserialize a persisted streaming-state snapshot into accumulators."""
+        rule_version = int(payload["rule_version"])
+        ring_states = {
+            str(zone): ring_state_from_dict(state)
+            for zone, state in payload.get("ring_states", {}).items()
+        }
+        nozzle_states: dict[tuple[str, str], RingAccumulatorState] = {}
+        for entry in payload.get("nozzle_states", []):
+            state = ring_state_from_dict(entry["state"])
+            nozzle_states[(str(entry["nozzle_id"]), state.ring_zone)] = state
+        return rule_version, ring_states, nozzle_states
+
+    def current_nozzle_summaries(self) -> tuple[NozzleMoistureSummary, ...]:
+        """Return deterministically ordered per-nozzle per-ring moisture summaries."""
+        return tuple(
+            _project_nozzle_summary(nozzle_id, self._nozzle_states[key])
+            for key in sorted(self._nozzle_states.keys())
+            for nozzle_id in (key[0],)
+        )
+
+    def fold_shard_nozzle_states(
+        self, samples: Sequence[NormalizedPowderSample], rule_version: int
+    ) -> dict[tuple[str, str], RingAccumulatorState]:
+        """Reduce one shard into per-nozzle per-ring constant-size states."""
+        grouped: dict[tuple[str, str], list[NormalizedPowderSample]] = {}
+        for sample in samples:
+            grouped.setdefault((sample.nozzle_id, sample.ring_zone), []).append(sample)
+        shard_states: dict[tuple[str, str], RingAccumulatorState] = {}
+        for (nozzle_id, ring_zone), items in grouped.items():
+            shard_states[(nozzle_id, ring_zone)] = self._binary_tree_fold(
+                ring_zone, rule_version, items
+            )
+        return shard_states
+
+    def build_output(
+        self, rule_version: int, states: dict[str, RingAccumulatorState]
+    ) -> TowerReductionOutput:
+        """Project arbitrary ring accumulator states into a reduction output."""
+        return self._build_output(rule_version, states)
 
     def merge_ring_states(
         self, a: RingAccumulatorState, b: RingAccumulatorState
@@ -207,6 +350,13 @@ class TowerRingReduceService:
             self._ring_states[z] = self.merge_ring_states(
                 self._ring_states[z], shard_out.ring_states[z]
             )
+        shard_nozzle = self.fold_shard_nozzle_states(samples, rule.rule_version)
+        for key, shard_state in shard_nozzle.items():
+            current = self._nozzle_states.get(key)
+            if current is None:
+                self._nozzle_states[key] = shard_state
+            else:
+                self._nozzle_states[key] = self.merge_ring_states(current, shard_state)
         self._recent_shard_states.append((batch_key, dict(shard_out.ring_states)))
         return self._build_output(rule.rule_version, self._ring_states)
 
@@ -253,13 +403,42 @@ class TowerRingReduceService:
         """Return a snapshot view of the bounded streaming tower state."""
         return self._build_output(self._rule_version, self._ring_states)
 
+    def merge_shard_states(
+        self,
+        ring_states: dict[str, RingAccumulatorState],
+        nozzle_states: dict[tuple[str, str], RingAccumulatorState],
+        rule: DairyRuleVersion,
+    ) -> TowerReductionOutput:
+        """Merge pre-reduced constant-size shard states (packer flush / restart)."""
+        if rule.rule_version != self._rule_version:
+            self.reset_for_rule(rule)
+        for z in _RING_ZONES:
+            self._ring_states[z] = self.merge_ring_states(
+                self._ring_states[z], ring_states.get(z, _empty_ring_state(z, rule.rule_version))
+            )
+        for key, shard_state in nozzle_states.items():
+            current = self._nozzle_states.get(key)
+            self._nozzle_states[key] = (
+                shard_state if current is None else self.merge_ring_states(current, shard_state)
+            )
+        return self._build_output(rule.rule_version, self._ring_states)
+
     def _build_output(
         self, rule_version: int, states: dict[str, RingAccumulatorState]
     ) -> TowerReductionOutput:
         summaries = {z: states[z].to_summary() for z in _RING_ZONES}
+        nozzle_summaries = (
+            tuple(
+                _project_nozzle_summary(nozzle_id, state)
+                for (nozzle_id, _ring), state in sorted(self._nozzle_states.items())
+            )
+            if rule_version == self._rule_version
+            else ()
+        )
         return TowerReductionOutput(
             rule_version=rule_version,
             total_valid_count=sum(states[z].count for z in _RING_ZONES),
             ring_states=dict(states),
             ring_summaries=summaries,
+            nozzle_summaries=nozzle_summaries,
         )

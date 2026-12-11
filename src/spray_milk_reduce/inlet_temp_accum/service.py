@@ -188,3 +188,28 @@ class InletTempAccumService:
             version_isolation_resets=self._version_resets,
             ring_temp_offsets_c=dict(self._ring_offsets),
         )
+
+    def snapshot(self) -> dict:
+        """Serialize the full accumulator (including pending buffers) for WAL."""
+        return {
+            "rule_version": self._rule_version,
+            "step_count": self._step_count,
+            "version_resets": self._version_resets,
+            "ring_offsets": dict(self._ring_offsets),
+            "pending_batches": self._pending_batches,
+            "acc_sum": dict(self._acc_sum),
+            "acc_comp": dict(self._acc_comp),
+            "acc_count": dict(self._acc_count),
+        }
+
+    def restore(self, payload: dict) -> None:
+        """Rebuild accumulator state after a process restart from a WAL snapshot."""
+        self._rule_version = int(payload["rule_version"])
+        self._step_count = int(payload["step_count"])
+        self._version_resets = int(payload.get("version_resets", 0))
+        self._ring_offsets = {z: float(payload["ring_offsets"].get(z, 0.0)) for z in _RINGS}
+        self._pending_batches = int(payload.get("pending_batches", 0))
+        self._acc_sum = {z: float(payload.get("acc_sum", {}).get(z, 0.0)) for z in _RINGS}
+        self._acc_comp = {z: float(payload.get("acc_comp", {}).get(z, 0.0)) for z in _RINGS}
+        self._acc_count = {z: int(payload.get("acc_count", {}).get(z, 0)) for z in _RINGS}
+        self._last_step = None

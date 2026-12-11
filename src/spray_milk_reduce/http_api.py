@@ -22,6 +22,31 @@ ROUTES_SPEC: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/spray/state", "description": "Query active rule, ring stats, grad, and drift"},
     {"method": "GET", "path": "/api/v1/spray/audit", "description": "Query WAL commits, replays, and retractions"},
     {"method": "POST", "path": "/api/v1/spray/rollback", "description": "Switch or roll back active calibration rule"},
+    {
+        "method": "POST",
+        "path": "/api/v1/spray/packing/runs",
+        "description": "Submit a sub-batch into a system-decided mixed packing run",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/spray/packing/flush",
+        "description": "Explicitly close a buffered mixed packing run",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/spray/packing/sweep",
+        "description": "Close all packing runs past the event-time age fence",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/spray/packing/state",
+        "description": "Query open runs, packing policy, and flush audit",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/spray/nozzles",
+        "description": "Per-nozzle per-ring moisture sampling interface",
+    },
 )
 
 
@@ -73,6 +98,21 @@ class SprayApiRouter:
 
         if upper_method == "POST" and path == "/api/v1/spray/rollback":
             return self._handle_post_rollback(body)
+
+        if upper_method == "POST" and path == "/api/v1/spray/packing/runs":
+            return self._handle_post_packing_runs(body)
+
+        if upper_method == "POST" and path == "/api/v1/spray/packing/flush":
+            return self._handle_post_packing_flush(body)
+
+        if upper_method == "POST" and path == "/api/v1/spray/packing/sweep":
+            return self._handle_post_packing_sweep(body)
+
+        if upper_method == "GET" and path == "/api/v1/spray/packing/state":
+            return HTTPStatus.OK, self._pipeline.get_packing_state()
+
+        if upper_method == "GET" and path == "/api/v1/spray/nozzles":
+            return HTTPStatus.OK, self._pipeline.get_nozzle_moisture()
 
         return HTTPStatus.NOT_FOUND, {
             "error": "route_not_found",
@@ -170,6 +210,90 @@ class SprayApiRouter:
             return HTTPStatus.NOT_FOUND, {"error": str(exc)}
         except (TypeError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+
+    def _parse_batch_payload(self, payload: dict[str, Any]):
+        raw_samples = payload.get("samples")
+        if not isinstance(raw_samples, list):
+            return None, {"error": "samples (list) is required"}
+        try:
+            samples = [SpraySample.from_dict(item) for item in raw_samples]
+            watermark_ms = int(
+                payload.get(
+                    "watermark_ms",
+                    max((s.event_ts_ms for s in samples), default=0),
+                )
+            )
+            expected_ver = payload.get("expected_rule_version")
+            expected_int = int(expected_ver) if expected_ver is not None else None
+            max_lateness = int(payload.get("max_lateness_ms", 60_000))
+        except (KeyError, TypeError, ValueError) as exc:
+            return None, {"error": f"invalid sample payload: {exc}"}
+        return (samples, watermark_ms, expected_int, max_lateness), None
+
+    def _handle_post_packing_runs(self, body: bytes) -> tuple[int, dict[str, Any]]:
+        payload, err = self._parse_json_body(body)
+        if err or payload is None:
+            return HTTPStatus.BAD_REQUEST, {"error": err}
+        run_id = str(payload.get("run_id", "")).strip()
+        batch_key = str(payload.get("batch_key", "")).strip()
+        if not run_id or not batch_key:
+            return HTTPStatus.BAD_REQUEST, {
+                "error": "run_id (non-empty str) and batch_key (non-empty str) are required"
+            }
+        parsed, parse_err = self._parse_batch_payload(payload)
+        if parse_err is not None:
+            return HTTPStatus.BAD_REQUEST, parse_err
+        samples, watermark_ms, expected_int, max_lateness = parsed
+        try:
+            result = self._pipeline.ingest_packing_sub_batch(
+                run_id=run_id,
+                batch_key=batch_key,
+                samples=samples,
+                watermark_ms=watermark_ms,
+                expected_rule_version=expected_int,
+                max_lateness_ms=max_lateness,
+            )
+        except VersionConflictError as exc:
+            return HTTPStatus.CONFLICT, {
+                "error": "version_conflict",
+                "expected_rule_version": exc.expected_version,
+                "active_rule_version": exc.active_version,
+                "detail": str(exc),
+            }
+        return HTTPStatus.OK, result
+
+    def _handle_post_packing_flush(self, body: bytes) -> tuple[int, dict[str, Any]]:
+        payload, err = self._parse_json_body(body)
+        if err or payload is None:
+            return HTTPStatus.BAD_REQUEST, {"error": err}
+        run_id = str(payload.get("run_id", "")).strip()
+        if not run_id:
+            return HTTPStatus.BAD_REQUEST, {"error": "run_id (non-empty str) is required"}
+        expected_ver = payload.get("expected_rule_version")
+        expected_int = int(expected_ver) if expected_ver is not None else None
+        try:
+            result = self._pipeline.flush_packing_run(
+                run_id, expected_rule_version=expected_int
+            )
+        except VersionConflictError as exc:
+            return HTTPStatus.CONFLICT, {
+                "error": "version_conflict",
+                "expected_rule_version": exc.expected_version,
+                "active_rule_version": exc.active_version,
+                "detail": str(exc),
+            }
+        return HTTPStatus.OK, result
+
+    def _handle_post_packing_sweep(self, body: bytes) -> tuple[int, dict[str, Any]]:
+        payload, _ = self._parse_json_body(body)
+        payload = payload or {}
+        if "watermark_ms" not in payload:
+            return HTTPStatus.BAD_REQUEST, {"error": "watermark_ms is required"}
+        try:
+            watermark_ms = int(payload["watermark_ms"])
+        except (TypeError, ValueError):
+            return HTTPStatus.BAD_REQUEST, {"error": "invalid watermark_ms"}
+        return HTTPStatus.OK, self._pipeline.sweep_aged_packing_runs(watermark_ms)
 
 
 def create_http_server(

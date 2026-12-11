@@ -7,7 +7,7 @@ import json
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, Sequence
 
 from .contracts import (
     DairyRuleVersion,
@@ -34,6 +34,30 @@ _SCHEMA_SQL = (
     "snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT, batch_key TEXT NOT NULL, "
     "rule_version INTEGER NOT NULL, digest TEXT NOT NULL, "
     "ring_summary_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);",
+    # Phase 2 durability: open mixed-packing runs buffered as constant-size stats.
+    "CREATE TABLE IF NOT EXISTS packing_buffers ("
+    "run_id TEXT NOT NULL, batch_key TEXT NOT NULL, rule_version INTEGER NOT NULL, "
+    "sample_count INTEGER NOT NULL, watermark_ms INTEGER NOT NULL, "
+    "min_event_ts_ms INTEGER NOT NULL DEFAULT 0, "
+    "max_event_ts_ms INTEGER NOT NULL, state_json TEXT NOT NULL, "
+    "created_at_ms INTEGER NOT NULL, PRIMARY KEY (run_id, batch_key));",
+    # Phase 2 durability: streaming accumulator + gradient checkpoints per rule.
+    "CREATE TABLE IF NOT EXISTS control_checkpoints ("
+    "rule_version INTEGER PRIMARY KEY, reducer_state_json TEXT NOT NULL, "
+    "grad_state_json TEXT NOT NULL, packer_state_json TEXT NOT NULL, "
+    "updated_at_ms INTEGER NOT NULL);",
+    # Phase 2 audit: closed logical packing runs and their flush rationale.
+    # A run_id can be reopened after a flush, so run_id is a non-unique logical
+    # key; each closed run instance gets its own monotonically increasing row.
+    "CREATE TABLE IF NOT EXISTS packing_runs ("
+    "run_seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, "
+    "rule_version INTEGER NOT NULL, flush_reason TEXT NOT NULL, "
+    "sub_batch_count INTEGER NOT NULL, sample_count INTEGER NOT NULL, "
+    "watermark_ms INTEGER NOT NULL, nozzle_ids_json TEXT NOT NULL, "
+    "created_at_ms INTEGER NOT NULL);",
+    # Phase 2: monotonic per-run open/close epoch for run_id reuse.
+    "CREATE TABLE IF NOT EXISTS packing_run_sequences ("
+    "run_id TEXT PRIMARY KEY, run_epoch INTEGER NOT NULL);",
 )
 
 
@@ -273,6 +297,236 @@ class DairySnapWalStore:
                 ring_summary=json.loads(str(row["ring_summary_json"])),
                 created_at_ms=int(row["created_at_ms"]),
             )
+
+    # ------------------------------------------------------------------
+    # Phase 2: mixed dynamic packing durability and restart checkpoints.
+    # ------------------------------------------------------------------
+
+    def buffer_packing_sub_batch(
+        self,
+        run_id: str,
+        batch_key: str,
+        rule_version: int,
+        sample_count: int,
+        watermark_ms: int,
+        min_event_ts_ms: int,
+        max_event_ts_ms: int,
+        state: dict[str, Any],
+    ) -> bool:
+        """Persist one buffered sub-batch; idempotent on (run_id, batch_key)."""
+        state_json = json.dumps(state, sort_keys=True, separators=(",", ":"))
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing = self._conn.execute(
+                    "SELECT 1 FROM packing_buffers WHERE run_id = ? AND batch_key = ?;",
+                    (run_id, batch_key),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT;")
+                    return False
+                self._conn.execute(
+                    "INSERT INTO packing_buffers (run_id, batch_key, rule_version, "
+                    "sample_count, watermark_ms, min_event_ts_ms, max_event_ts_ms, "
+                    "state_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                    (
+                        run_id, batch_key, rule_version, sample_count, watermark_ms,
+                        min_event_ts_ms, max_event_ts_ms, state_json, _now_ms(),
+                    ),
+                )
+                self._conn.execute("COMMIT;")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def load_packing_buffers(self) -> list[dict[str, Any]]:
+        """Load all open packing-run sub-batches for restart recovery."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM packing_buffers ORDER BY run_id, rowid ASC;"
+            ).fetchall()
+            return [
+                {
+                    "run_id": str(r["run_id"]),
+                    "batch_key": str(r["batch_key"]),
+                    "rule_version": int(r["rule_version"]),
+                    "sample_count": int(r["sample_count"]),
+                    "watermark_ms": int(r["watermark_ms"]),
+                    "min_event_ts_ms": int(
+                        r["min_event_ts_ms"] if "min_event_ts_ms" in r.keys()
+                        else r["max_event_ts_ms"]
+                    ),
+                    "max_event_ts_ms": int(r["max_event_ts_ms"]),
+                    "state": json.loads(str(r["state_json"])),
+                }
+                for r in rows
+            ]
+
+    def has_buffered_sub_batch(self, run_id: str, batch_key: str) -> bool:
+        """O(1) indexed idempotency probe for one buffered sub-batch."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM packing_buffers WHERE run_id = ? AND batch_key = ? LIMIT 1;",
+                (run_id, batch_key),
+            ).fetchone()
+            return row is not None
+
+    def count_packing_buffers(self) -> int:
+        """Return the number of currently buffered sub-batch rows."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM packing_buffers;"
+            ).fetchone()
+            return int(row["cnt"])
+
+    def clear_packing_run(self, run_id: str) -> int:
+        """Delete buffered sub-batch rows once a logical run has been flushed."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur = self._conn.execute(
+                    "DELETE FROM packing_buffers WHERE run_id = ?;", (run_id,)
+                )
+                removed = cur.rowcount
+                self._conn.execute("COMMIT;")
+                return removed
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def clear_packing_buffers_for_rule(self, rule_version: int) -> int:
+        """Drop all open packing buffers bound to a superseded rule version."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cur = self._conn.execute(
+                    "DELETE FROM packing_buffers WHERE rule_version = ?;",
+                    (rule_version,),
+                )
+                removed = cur.rowcount
+                self._conn.execute("COMMIT;")
+                return removed
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def save_control_checkpoint(
+        self,
+        rule_version: int,
+        reducer_state: dict[str, Any],
+        grad_state: dict[str, Any],
+        packer_state: dict[str, Any],
+    ) -> None:
+        """Upsert the full streaming control checkpoint for one rule version."""
+        reducer_json = json.dumps(reducer_state, sort_keys=True, separators=(",", ":"))
+        grad_json = json.dumps(grad_state, sort_keys=True, separators=(",", ":"))
+        packer_json = json.dumps(packer_state, sort_keys=True, separators=(",", ":"))
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute(
+                    "INSERT INTO control_checkpoints (rule_version, reducer_state_json, "
+                    "grad_state_json, packer_state_json, updated_at_ms) "
+                    "VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT(rule_version) DO UPDATE SET "
+                    "reducer_state_json = excluded.reducer_state_json, "
+                    "grad_state_json = excluded.grad_state_json, "
+                    "packer_state_json = excluded.packer_state_json, "
+                    "updated_at_ms = excluded.updated_at_ms;",
+                    (rule_version, reducer_json, grad_json, packer_json, _now_ms()),
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def load_control_checkpoint(self, rule_version: int) -> dict[str, Any] | None:
+        """Fetch the persisted control checkpoint for a rule version, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM control_checkpoints WHERE rule_version = ?;",
+                (rule_version,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "rule_version": int(row["rule_version"]),
+                "reducer_state": json.loads(str(row["reducer_state_json"])),
+                "grad_state": json.loads(str(row["grad_state_json"])),
+                "packer_state": json.loads(str(row["packer_state_json"])),
+            }
+
+    def next_packing_run_epoch(self, run_id: str) -> int:
+        """Atomically advance and return the open/close epoch for a logical run."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = self._conn.execute(
+                    "SELECT run_epoch FROM packing_run_sequences WHERE run_id = ?;",
+                    (run_id,),
+                ).fetchone()
+                epoch = 1 if row is None else int(row["run_epoch"]) + 1
+                self._conn.execute(
+                    "INSERT INTO packing_run_sequences (run_id, run_epoch) VALUES (?, ?) "
+                    "ON CONFLICT(run_id) DO UPDATE SET run_epoch = excluded.run_epoch;",
+                    (run_id, epoch),
+                )
+                self._conn.execute("COMMIT;")
+                return epoch
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def record_packing_run(
+        self,
+        run_id: str,
+        rule_version: int,
+        flush_reason: str,
+        sub_batch_count: int,
+        sample_count: int,
+        watermark_ms: int,
+        nozzle_ids: Sequence[str],
+        run_epoch: int,
+    ) -> None:
+        """Append a closed packing run instance to the durable audit trail."""
+        nozzle_json = json.dumps(sorted(nozzle_ids), separators=(",", ":"))
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute(
+                    "INSERT INTO packing_runs (run_id, rule_version, flush_reason, "
+                    "sub_batch_count, sample_count, watermark_ms, nozzle_ids_json, created_at_ms) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+                    (
+                        run_id, rule_version, flush_reason, sub_batch_count, sample_count,
+                        watermark_ms, nozzle_json, _now_ms(),
+                    ),
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def list_packing_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent closed packing-run audit records."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM packing_runs ORDER BY run_seq DESC LIMIT ?;", (limit,)
+            ).fetchall()
+            return [
+                {
+                    "run_id": str(r["run_id"]),
+                    "rule_version": int(r["rule_version"]),
+                    "flush_reason": str(r["flush_reason"]),
+                    "sub_batch_count": int(r["sub_batch_count"]),
+                    "sample_count": int(r["sample_count"]),
+                    "watermark_ms": int(r["watermark_ms"]),
+                    "nozzle_ids": json.loads(str(r["nozzle_ids_json"])),
+                    "created_at_ms": int(r["created_at_ms"]),
+                }
+                for r in rows
+            ]
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""

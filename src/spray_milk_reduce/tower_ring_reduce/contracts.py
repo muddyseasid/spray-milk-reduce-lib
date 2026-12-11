@@ -101,12 +101,52 @@ class TowerReductionOutput:
     ring_states: dict[str, RingAccumulatorState]
     ring_summaries: dict[str, RingReductionSummary]
     pack_strategy: str = "canonical_ring"
+    nozzle_summaries: tuple[NozzleMoistureSummary, ...] = ()
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
             "rule_version": self.rule_version,
             "total_valid_count": self.total_valid_count,
             "rings": {z: s.to_dict() for z, s in self.ring_summaries.items()},
+        }
+
+    def to_nozzle_dict(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """Project nozzle summaries as ``{nozzle_id: {ring_zone: summary}}``."""
+        grouped: dict[str, dict[str, dict[str, Any]]] = {}
+        for summary in self.nozzle_summaries:
+            grouped.setdefault(summary.nozzle_id, {})[summary.ring_zone] = summary.to_dict()
+        return grouped
+
+
+@dataclass(frozen=True, slots=True)
+class NozzleMoistureSummary:
+    """Per-nozzle, per-ring moisture sufficient-statistics projection (phase 2).
+
+    The nozzle accumulator uses the identical double-double merge kernel as the
+    ring accumulator, so mixed-report and single-report feeds produce bit-stable
+    results and rolling the nozzle summaries back up by ring reproduces the
+    ring-level summary exactly.
+    """
+
+    nozzle_id: str
+    ring_zone: str
+    rule_version: int
+    count: int
+    moisture_mean: float
+    moisture_var: float
+    norm_moisture_mean: float
+    norm_moisture_mean_var: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "nozzle_id": self.nozzle_id,
+            "ring_zone": self.ring_zone,
+            "rule_version": self.rule_version,
+            "count": self.count,
+            "moisture_mean": round(self.moisture_mean, 12),
+            "moisture_var": round(self.moisture_var, 12),
+            "norm_moisture_mean": round(self.norm_moisture_mean, 12),
+            "norm_moisture_mean_var": round(self.norm_moisture_mean_var, 12),
         }
 
 
